@@ -30,7 +30,7 @@ class HaierConfig:
     reconnect_jitter: float = 0.2
     stable_connection_seconds: float = 60.0
     gateway_host: str = "gw.haier.net"
-    gateway_ip: str = "101.200.137.150"
+    gateway_ip: str = "39.107.47.160"
     gateway_port: int = 56212
     gateway_insecure_tls: bool = True
     cache_ttl_seconds: int = 86400

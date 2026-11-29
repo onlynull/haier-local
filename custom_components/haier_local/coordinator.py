@@ -45,9 +45,15 @@ class HaierLocalCoordinator(DataUpdateCoordinator[DeviceState | None]):
                 delay = min(delay * 2, 300.0)
                 continue
             try:
-                state = await self.client.async_get_status(timeout=15.0)
+                state = await self.client.async_get_status(timeout=90.0)
             except HaierError as exc:
                 _LOGGER.warning("%s 暂时不可达，%.0f 秒后重试：%s", self.spec.name, delay, exc)
+                await self.client.async_stop()
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 300.0)
+                continue
+            if not state or not state.available:
+                _LOGGER.warning("%s 已连接但尚未可用，%.0f 秒后重试：%s", self.spec.name, delay, self.client.connection_detail)
                 await self.client.async_stop()
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 300.0)

@@ -59,7 +59,7 @@ Home Assistant 自定义集成，在局域网内控制海尔智家设备。当�
 ## 署名
 
 - 本地控制协议：中国区海尔智家模块 TCP 56800，uSS/UWT + AES LocalKey。写指令使用 haismart CAE `0x2714` + OLD-EPP `5Dxx`，零冷水单次/定时走 Operation `000F`/`0019`/`0010`。
-- 安装登录：海尔智家账号，用于匹配模块号并获取 LocalKey。
+- 安装登录：海尔智家账号，用于匹配模块号并获取 LocalKey。同一账号只建一条 MQTT：先用网宿 HTTP DNS 解析 `gw.haier.net`，再探测当前 MQTT 业务机，一次连接取齐两台设备的密钥后立即断开。局域网长连接不经过 MQTT。
 - 品牌图标：海尔 Haier 标识，仅用于本集成识别。
 
 ## 注意

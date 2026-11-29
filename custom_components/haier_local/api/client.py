@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .cache import CacheStore
-from .cloud import CloudService
+from .cloud import AccountCloud, CloudService
 from .config import PACKAGE_DIR, HaierConfig
 from .control import DeviceController
 from .errors import TransportError
@@ -25,10 +25,11 @@ class HaierClient:
 
     def __init__(self, config: HaierConfig | None = None, *,
                  config_path: str | Path | None = None,
-                 cache_path: str | Path | None = None) -> None:
+                 cache_path: str | Path | None = None,
+                 account: AccountCloud | None = None) -> None:
         self.config = config or HaierConfig.load(config_path)
         self.cache = CacheStore(cache_path or PACKAGE_DIR / "data" / "cache.json")
-        self.cloud = CloudService(self.config, self.cache)
+        self.cloud = CloudService(self.config, self.cache, account=account)
         self.transport = LanTransport(self.config)
         self.control = DeviceController(self)
         self._last_state: DeviceState | None = None
@@ -82,12 +83,12 @@ class HaierClient:
     async def async_stop(self) -> None:
         await asyncio.to_thread(self.stop)
 
-    def get_status(self, timeout: float = 15.0) -> DeviceState:
-        """返回最新状态；尚无状态时等待首个推送。"""
+    def get_status(self, timeout: float = 90.0) -> DeviceState:
+        """返回最新可用状态；首次连接会等到设备真正上线。"""
         self.start()
         deadline = time.monotonic() + timeout
         with self._condition:
-            while self._last_state is None:
+            while self._last_state is None or not self._last_state.available:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TransportError(f"等待设备状态超时: {self._connection_detail}")

@@ -22,7 +22,8 @@ APP_KEY = '5dfca8714eb26e3a776e58a8273c8752'
 LOGIN_API = 'https://zj.haier.net/api-gw/oauthserver/account/v1/login'
 DEVICES_API = 'https://uws.haier.net/uds/v1/protected/deviceinfos'
 DEFAULT_HOST = 'gw.haier.net'
-DEFAULT_PORT = 56811
+DEFAULT_PORT = 56212
+CURRENT_MQTT_BROKER_IP = '39.107.47.160'
 DEFAULT_LOCAL_PORT = 56800
 DEFAULT_KEY_CACHE = 'haier_localkey.json'
 DEFAULT_AUTH_CACHE = 'haier_auth_cache.json'
@@ -228,6 +229,12 @@ def mqtt_subscribe(s, topic, pid=1):
 def mqtt_publish(s, topic, payload):
     s.sendall(packet(48, enc_utf8(topic) + payload.encode()))
 
+def mqtt_disconnect(s):
+    try:
+        s.sendall(packet(224, b''))
+    except Exception:
+        pass
+
 def parse_publish(first, body):
     ln = struct.unpack('>H', body[:2])[0]
     topic = body[2:2 + ln].decode(errors='replace')
@@ -264,106 +271,305 @@ def decode_localkey_message(payload: bytes, verbose: bool=True):
         return inner
     return None
 
-def run_gateway(host, port, mqtt_client_id, username, password, token, device_id, timeout, connect_ip=None, legacy_tls=False, insecure_legacy_tls=False):
-    target = connect_ip or host
-    target_source = 'explicit --connect-ip' if connect_ip else 'DNS-resolved host'
-    print(f'\n[*] Connecting TCP {target}:{port} (TLS SNI={host}, source={target_source})')
+WANGSU_HTTPDNS = 'https://edge.wshttpdns.com/'
+MQTT_BROKER_PORT = 56212
+MASTER_PORT = 56811
+
+
+def httpdns_wangsu(host):
+    """官方 App 用网宿 HTTP DNS 解析 gw.haier.net。"""
+    url = f'{WANGSU_HTTPDNS}?ws_domain={host}&ws_ret_type=json'
+    try:
+        response = requests.get(url, headers={'User-Agent': 'HAIER', 'Accept': '*/*'}, timeout=8)
+        obj = response.json()
+    except Exception as e:
+        print(f'[!] HTTP DNS failed: {e!r}')
+        return []
+    data = (obj.get('data') or {}).get(host) or {}
+    ips = [str(ip) for ip in (data.get('ips') or []) if ip]
+    print(f'[*] HTTP DNS {host} -> {", ".join(ips) or "<none>"} ttl={data.get("ttl")}')
+    return ips
+
+
+def system_dns_ips(host, port):
+    ips = []
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        addrs = sorted({x[4][0] for x in infos})
-        print(f'[*] DNS {host} -> {', '.join(addrs)}')
     except Exception as e:
         print(f'[!] DNS lookup failed: {e!r}')
-    t0 = time.monotonic()
-    try:
-        raw = socket.create_connection((target, port), timeout=10)
-    except Exception as e:
-        dt = time.monotonic() - t0
-        print(f'[!] TCP connect failed after {dt:.2f}s: {type(e).__name__}: {e}')
-        print('[!] This failed BEFORE TLS/MQTT. MQTT credentials were not tested.')
-        return {'stage': 'tcp_connect', 'target': target, 'port': port, 'error': repr(e)}
-    print(f'[+] TCP connected in {time.monotonic() - t0:.3f}s')
+        return ips
+    for info in infos:
+        ip = info[4][0]
+        if ip not in ips:
+            ips.append(ip)
+    return ips
+
+
+def gateway_connect_targets(host, port, connect_ip=None):
+    """候选顺序：配置 IP、当前业务机、HTTP DNS、系统 DNS、域名。"""
+    targets = []
+    for ip in (connect_ip, CURRENT_MQTT_BROKER_IP):
+        if ip and ip not in targets:
+            targets.append(ip)
+    for ip in system_dns_ips(host, port):
+        if ip not in targets:
+            targets.append(ip)
+    if host and host not in targets:
+        targets.append(host)
+    return targets
+
+
+def _gateway_ssl_context(port, insecure_legacy_tls=False):
     ctx = ssl.create_default_context()
-    auto_legacy_tls = port == 56811
-    if legacy_tls or insecure_legacy_tls or auto_legacy_tls:
+    if port == MASTER_PORT or insecure_legacy_tls:
         try:
             ctx.set_ciphers('DEFAULT:@SECLEVEL=0')
-            why = 'automatic for port 56811' if auto_legacy_tls and (not (legacy_tls or insecure_legacy_tls)) else 'requested'
-            print(f'[i] legacy TLS compatibility enabled ({why}): OpenSSL security level lowered to 0; certificate verification remains enabled')
         except ssl.SSLError as e:
             print(f'[!] could not lower TLS security level: {e}')
     if insecure_legacy_tls:
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        print('[i] insecure legacy TLS enabled: certificate-chain verification disabled')
-    s = ctx.wrap_socket(raw, server_hostname=host)
-    s.settimeout(max(5.0, timeout))
-    try:
-        print(f'[+] TLS: {s.version()} cipher={s.cipher()}')
-        der = s.getpeercert(binary_form=True)
-        if der:
-            fp = hashlib.sha256(der).hexdigest()
-            print(f'[+] peer cert SHA256={fp}')
-        cert = s.getpeercert()
-        if cert:
-            print(f'[+] peer subject={cert.get('subject')}')
-        rc = mqtt_connect(s, mqtt_client_id, username, password)
-        if rc != 0:
-            return {'stage': 'mqtt_connect', 'rc': rc}
-        down = f'Client/{mqtt_client_id}/Business/Down'
-        up = f'Client/{mqtt_client_id}/Business/Up'
-        mqtt_subscribe(s, down)
-        sn = str(int(time.time() * 1000) % 1000000000)
-        req = make_localkey_request(device_id, token, sn)
-        safe = json.loads(req)
-        safe['tokens'] = [redact(token)]
-        print('[>] request:')
-        print(json.dumps(safe, ensure_ascii=False, indent=2))
-        mqtt_publish(s, up, req)
-        s.settimeout(min(2.0, max(0.5, timeout)))
-        print(f'[+] published to {up}')
-        print(f'[*] waiting {timeout:.1f}s for Business/Down')
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
+    return ctx
+
+
+def _open_tls(ip, port, sni, timeout=2, insecure_legacy_tls=True):
+    raw = socket.create_connection((ip, port), timeout=timeout)
+    ctx = _gateway_ssl_context(port, insecure_legacy_tls=insecure_legacy_tls)
+    sock = ctx.wrap_socket(raw, server_hostname=sni)
+    sock.settimeout(max(4.0, timeout))
+    return sock
+
+
+def _parse_master_endpoint(data):
+    text = data.decode('utf-8', 'replace')
+    start = text.find('{')
+    while start >= 0:
+        end = text.find('}', start)
+        while end >= 0:
+            chunk = text[start:end + 1]
             try:
-                first, body = recv_packet(s)
-            except socket.timeout:
+                obj = json.loads(chunk)
+            except Exception:
+                end = text.find('}', end + 1)
                 continue
-            typ = first >> 4
-            if typ == 3:
-                topic, payload = parse_publish(first, body)
-                print(f'\n[<] PUBLISH {topic} ({len(payload)} bytes)')
-                inner = decode_localkey_message(payload, verbose=False)
-                if inner:
-                    rsp_sn = str(inner.get('sn', ''))
-                    if rsp_sn and rsp_sn != sn:
-                        print(f'[i] unrelated sn={rsp_sn}, ours={sn}')
-                        continue
-                    err = inner.get('errNo')
-                    key = inner.get('key') or inner.get('localKey') or inner.get('localkey')
-                    vers = inner.get('vers') or inner.get('version') or inner.get('localKeyVers')
-                    if err not in (None, 0, '0'):
-                        print(f'[!] gateway errNo={err}')
-                        return {'stage': 'localkey', 'errNo': err, 'inner': inner}
-                    if key:
-                        print('\n' + '=' * 70)
-                        print('[+] LOCALKEY FOUND')
-                        print(f'    device : {device_id}')
-                        print(f'    key    : {redact(key, 4)}')
-                        print(f'    version: {vers}')
-                        print('=' * 70)
-                        return {'stage': 'done', 'key': key, 'version': vers, 'inner': inner}
-            elif typ == 13:
-                print('[<] PINGRESP')
-            else:
-                print(f'[<] MQTT type={typ} len={len(body)} raw={body[:80].hex(' ')}')
-        print('[!] no matching LocalKey response')
-        return {'stage': 'timeout'}
-    finally:
+            host = obj.get('host') or obj.get('sslDomain') or obj.get('ssl_domain')
+            port = obj.get('port')
+            if host and port:
+                return str(host), int(port)
+            break
+        start = text.find('{', start + 1)
+    return None
+
+
+def try_master_redirect(ip, sni, client_id, token, timeout=4):
+    """56811 是 App 的 master 入口，应答里带真正的 MQTT host/port。"""
+    body = compact({
+        'protocolVers': '1.2.3',
+        'clientId': str(client_id),
+        'connType': '1',
+        'svcVers': '1.0.0',
+        'libVers': 'UCP-MQTT-UACP',
+        'userAGpType': 'MqttUsdk',
+        'appId': APP_ID,
+        'appVers': '11.2.0',
+        'userId': str(client_id),
+        'token': token,
+        'userAGpVers': '1.1.1',
+    }).encode()
+    frames = [
+        struct.pack('>HHI', 1, 1, len(body)) + body,
+        struct.pack('>HI', 1, len(body)) + body,
+        struct.pack('>I', len(body)) + body,
+        body,
+    ]
+    for frame in frames:
+        sock = None
         try:
-            s.close()
+            sock = _open_tls(ip, MASTER_PORT, sni, timeout=timeout)
+            sock.settimeout(timeout)
+            sock.sendall(frame)
+            data = sock.recv(2048)
+        except Exception:
+            data = b''
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        parsed = _parse_master_endpoint(data) if data else None
+        if parsed:
+            print(f'[+] master redirect {ip}:{MASTER_PORT} -> {parsed[0]}:{parsed[1]}')
+            return parsed
+    return None
+
+
+def mqtt_broker_candidates(host, connect_ip=None, client_id=None, token=None):
+    """HTTP DNS + master 回包 + 已知业务机，供一次 MQTT 探测使用。"""
+    candidates = []
+    for ip in (connect_ip, CURRENT_MQTT_BROKER_IP):
+        if ip and ip not in candidates:
+            candidates.append(ip)
+    entry_ips = httpdns_wangsu(host) + system_dns_ips(host, MASTER_PORT)
+    for ip in entry_ips:
+        if ip not in candidates:
+            candidates.append(ip)
+    if host not in candidates:
+        candidates.append(host)
+    print(f'[*] MQTT broker candidates: {", ".join(str(item) for item in candidates)}')
+    return candidates
+
+
+def discover_mqtt_broker(host, connect_ip=None, client_id=None, token=None, insecure_legacy_tls=True):
+    """发现当前可 CONNACK 的 MQTT 业务机。"""
+    _, username, password = derive_gateway_auth()
+    probe_id = default_mqtt_client_id(f'probe-{host}')
+    for ip in mqtt_broker_candidates(host, connect_ip=connect_ip, client_id=client_id, token=token):
+        sock = None
+        try:
+            print(f'[*] Probe MQTT {ip}:{MQTT_BROKER_PORT} (SNI={host})')
+            sock = _open_tls(ip, MQTT_BROKER_PORT, host, timeout=2, insecure_legacy_tls=insecure_legacy_tls)
+            sock.settimeout(4)
+            rc = mqtt_connect(sock, probe_id, username, password)
+        except Exception as e:
+            print(f'[!] MQTT probe {ip}:{MQTT_BROKER_PORT} {type(e).__name__}: {e}')
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            continue
+        mqtt_disconnect(sock)
+        try:
+            sock.close()
         except Exception:
             pass
+        if rc == 0:
+            return {'host': host, 'ip': ip, 'port': MQTT_BROKER_PORT}
+    return None
+
+
+def fetch_local_keys(host, device_ids, token, client_id, timeout=12.0, connect_ip=None, insecure_legacy_tls=True):
+    """一个账号只建一条 MQTT，批量取 LocalKey，取完立刻断开。"""
+    ids = [str(item) for item in device_ids if item]
+    if not ids:
+        return {'stage': 'no_devices'}
+    mqtt_client_id = default_mqtt_client_id(str(client_id))
+    _, username, password = derive_gateway_auth()
+    sock = None
+    broker = None
+    last_error = None
+    for ip in mqtt_broker_candidates(host, connect_ip=connect_ip, client_id=client_id, token=token):
+        try:
+            print(f'[*] MQTT {ip}:{MQTT_BROKER_PORT} (SNI={host})')
+            sock = _open_tls(ip, MQTT_BROKER_PORT, host, timeout=2, insecure_legacy_tls=insecure_legacy_tls)
+            sock.settimeout(max(5.0, timeout))
+            rc = mqtt_connect(sock, mqtt_client_id, username, password)
+            if rc == 0:
+                broker = {'host': host, 'ip': ip, 'port': MQTT_BROKER_PORT}
+                break
+            last_error = f'rc={rc}'
+        except Exception as e:
+            last_error = f'{type(e).__name__}: {e}'
+            print(f'[!] MQTT {ip}:{MQTT_BROKER_PORT} {last_error}')
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            sock = None
+    if sock is None and client_id and token:
+        for ip in httpdns_wangsu(host)[:2]:
+            try:
+                redirected = try_master_redirect(ip, host, client_id, token)
+            except Exception as e:
+                print(f'[!] master {ip}: {type(e).__name__}: {e}')
+                redirected = None
+            if not redirected:
+                continue
+            redirect_ip, redirect_port = redirected
+            port = redirect_port or MQTT_BROKER_PORT
+            try:
+                sock = _open_tls(redirect_ip, port, host, timeout=2, insecure_legacy_tls=insecure_legacy_tls)
+                sock.settimeout(max(5.0, timeout))
+                rc = mqtt_connect(sock, mqtt_client_id, username, password)
+                if rc == 0:
+                    broker = {'host': host, 'ip': redirect_ip, 'port': port}
+                    break
+            except Exception as e:
+                last_error = f'{type(e).__name__}: {e}'
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    sock = None
+    if sock is None or broker is None:
+        return {'stage': 'broker_not_found', 'error': last_error}
+    try:
+        down = f'Client/{mqtt_client_id}/Business/Down'
+        up = f'Client/{mqtt_client_id}/Business/Up'
+        mqtt_subscribe(sock, down)
+        pending = {}
+        for index, device_id in enumerate(ids):
+            sn = str((int(time.time() * 1000) + index) % 1000000000)
+            pending[sn] = device_id
+            req = make_localkey_request(device_id, token, sn)
+            mqtt_publish(sock, up, req)
+            print(f'[+] LocalKey request {device_id} sn={sn}')
+        sock.settimeout(min(2.0, max(0.5, timeout)))
+        found = {}
+        end = time.monotonic() + timeout
+        while time.monotonic() < end and len(found) < len(ids):
+            try:
+                first, body = recv_packet(sock)
+            except socket.timeout:
+                continue
+            if first >> 4 != 3:
+                continue
+            _topic, payload = parse_publish(first, body)
+            inner = decode_localkey_message(payload, verbose=False)
+            if not inner:
+                continue
+            key = inner.get('key') or inner.get('localKey') or inner.get('localkey')
+            vers = inner.get('vers') or inner.get('version') or inner.get('localKeyVers')
+            device_id = pending.get(str(inner.get('sn', ''))) or inner.get('dev')
+            if not key or not device_id:
+                continue
+            found[str(device_id)] = {'key': key, 'version': vers, 'inner': inner}
+            print(f'[+] LOCALKEY FOUND device={device_id} version={vers} key={redact(key, 4)}')
+        mqtt_disconnect(sock)
+        if not found:
+            return {'stage': 'timeout', 'broker': broker}
+        return {'stage': 'done', 'broker': broker, 'keys': found}
+    except TimeoutError as e:
+        return {'stage': 'mqtt_timeout', 'broker': broker, 'error': repr(e)}
+    except OSError as e:
+        return {'stage': 'mqtt_error', 'broker': broker, 'error': repr(e)}
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+def run_gateway(host, port, mqtt_client_id, username, password, token, device_id, timeout, connect_ip=None, legacy_tls=False, insecure_legacy_tls=False):
+    result = fetch_local_keys(
+        host, [device_id], token, mqtt_client_id, timeout=timeout,
+        connect_ip=connect_ip, insecure_legacy_tls=insecure_legacy_tls,
+    )
+    if result.get('stage') == 'done':
+        item = (result.get('keys') or {}).get(str(device_id)) or next(iter((result.get('keys') or {}).values()), None)
+        if item:
+            return {
+                'stage': 'done',
+                'key': item['key'],
+                'version': item.get('version'),
+                'inner': item.get('inner'),
+                'broker': result.get('broker'),
+            }
+    return result
+
 USS_INFO_HELLO = 0
 USS_INFO_HELLO_RESP = 1
 USS_INFO_HELLO_DONE = 2

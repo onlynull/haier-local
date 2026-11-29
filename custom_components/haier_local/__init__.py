@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from .api import HaierClient, HaierConfig
+from .api import AccountCloud, HaierClient, HaierConfig
 from .const import (
     CONF_FRIDGE_ID,
     CONF_FRIDGE_IP,
@@ -38,6 +38,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return False
     hass.data.setdefault(DOMAIN, {})
     coordinators: dict[str, HaierLocalCoordinator] = {}
+    account: AccountCloud | None = None
     for spec in DEVICES:
         api_config = HaierConfig(
             device_id=entry.data[spec.conf_id],
@@ -46,13 +47,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             phone=entry.data[CONF_PHONE],
             password=entry.data[CONF_PASSWORD],
         )
+        if account is None:
+            account = AccountCloud(api_config)
         cache_path = hass.config.path(".storage", DOMAIN, f"{spec.key}.json")
-        client = HaierClient(api_config, cache_path=cache_path)
+        client = HaierClient(api_config, cache_path=cache_path, account=account)
         coordinator = HaierLocalCoordinator(hass, client, spec)
         coordinators[spec.key] = coordinator
+    for coordinator in coordinators.values():
         await coordinator.async_start()
 
-    hass.data[DOMAIN][entry.entry_id] = {"coordinators": coordinators}
+    hass.data[DOMAIN][entry.entry_id] = {"coordinators": coordinators, "account": account}
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
     return True
